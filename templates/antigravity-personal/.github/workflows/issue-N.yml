@@ -1,0 +1,307 @@
+# 這個 workflow 會接手指定 issue，透過個人 Google 帳號訂閱額度執行 Antigravity CLI（agy -p），並把結果回寫到 issue comment 與 issue branch。
+name: "🦞 執行小龍蝦任務 #N"
+
+on:
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        description: "GitHub issue number to process"
+        required: true
+        type: string
+      comment_id:
+        description: "Existing issue comment ID to reuse for progress updates"
+        required: false
+        type: string
+      user_comment_id:
+        description: "User issue comment ID used to locate artifacts/{user_comment_id}/user.md"
+        required: false
+        type: string
+      event_source:
+        description: "Who is triggering this workflow: cron or issue"
+        required: false
+        type: choice
+        default: ""
+        options:
+          - ""
+          - cron
+          - issue
+      event_data:
+        description: "Additional data related to the event that triggered this workflow"
+        required: false
+        type: string
+        default: ""
+  repository_dispatch:
+    types: [coding-agent]
+
+run-name: "🦞 執行小龍蝦 #${{ github.event_name == 'repository_dispatch' && github.event.client_payload.issue_number || inputs.issue_number }}"
+
+concurrency:
+  group: "coding-agent-${{ github.repository }}-${{ github.event_name == 'repository_dispatch' && github.event.client_payload.issue_number || inputs.issue_number }}"
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  issues: write
+
+env:
+  ISSUE_NUMBER: "${{ github.event_name == 'repository_dispatch' && github.event.client_payload.issue_number || inputs.issue_number }}"
+  COMMENT_ID: "${{ github.event_name == 'repository_dispatch' && github.event.client_payload.comment_id || inputs.comment_id }}"
+  USER_COMMENT_ID: "${{ github.event_name == 'repository_dispatch' && github.event.client_payload.user_comment_id || inputs.user_comment_id }}"
+  AGY_MODEL: "${{ vars.AGY_MODEL || 'Gemini 4 Hydrogen (Medium)' }}"
+  AGY_PRINT_TIMEOUT: "${{ vars.AGY_PRINT_TIMEOUT || '20m' }}"
+  AGY_USE_G1_CREDITS: "${{ vars.AGY_USE_G1_CREDITS || 'false' }}"
+  AGY_CLI_DISABLE_AUTO_UPDATE: "true"
+
+jobs:
+  run-agent:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: "issue-${{ github.event_name == 'repository_dispatch' && github.event.client_payload.issue_number || inputs.issue_number }}"
+          fetch-depth: 1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+
+      - name: 狀態更新處理
+        if: ${{ (github.event_name == 'repository_dispatch' && github.event.client_payload.event_data == 'StatusUpdate') || inputs.event_data == 'StatusUpdate' }}
+        shell: bash
+        run: |
+          echo "StatusUpdate event detected, performing status update..."
+
+      - name: Setup Antigravity CLI credentials
+        if: ${{ (github.event_name == 'repository_dispatch' && github.event.client_payload.event_data != 'StatusUpdate') || inputs.event_data != 'StatusUpdate' }}
+        shell: bash
+        env:
+          AGY_OAUTH_TOKEN: ${{ secrets.AGY_OAUTH_TOKEN }}
+          AGY_MODEL: ${{ env.AGY_MODEL }}
+          AGY_USE_G1_CREDITS: ${{ env.AGY_USE_G1_CREDITS }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${AGY_OAUTH_TOKEN}" ]]; then
+            echo "::error::Missing required secret: AGY_OAUTH_TOKEN"
+            exit 1
+          fi
+
+          AGY_DIR="${HOME}/.gemini/antigravity-cli"
+          mkdir -p "${AGY_DIR}"
+
+          printf '%s' "${AGY_OAUTH_TOKEN}" > "${AGY_DIR}/antigravity-oauth-token"
+          chmod 600 "${AGY_DIR}/antigravity-oauth-token"
+
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+
+          agy_dir = os.path.join(os.environ["HOME"], ".gemini", "antigravity-cli")
+          token_path = os.path.join(agy_dir, "antigravity-oauth-token")
+          settings_path = os.path.join(agy_dir, "settings.json")
+
+          with open(token_path, "r", encoding="utf-8") as f:
+              data = json.load(f)
+
+          token = data.get("token", {})
+          if not isinstance(token, dict) or not token.get("refresh_token"):
+              sys.exit("ERROR: AGY_OAUTH_TOKEN must contain token.refresh_token")
+
+          model = os.environ["AGY_MODEL"]
+          use_g1_credits = os.environ.get("AGY_USE_G1_CREDITS", "false").strip().lower() == "true"
+
+          # 個人訂閱模式不可寫入 gcp 或 modelProvider 欄位，否則會切換為 GCP 或 Gemini API 計費
+          settings = {
+              "model": model,
+              "useG1Credits": use_g1_credits,
+          }
+          with open(settings_path, "w", encoding="utf-8") as f:
+              json.dump(settings, f, indent=2)
+              f.write("\n")
+
+          print(
+              f"Credentials configured (auth_method={data.get('auth_method', 'unknown')}, "
+              f"model={model}, useG1Credits={use_g1_credits})"
+          )
+          PY
+
+      - name: Install Antigravity CLI
+        if: ${{ (github.event_name == 'repository_dispatch' && github.event.client_payload.event_data != 'StatusUpdate') || inputs.event_data != 'StatusUpdate' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL https://antigravity.google/cli/install.sh | bash
+          echo "${HOME}/.local/bin" >> "$GITHUB_PATH"
+          "${HOME}/.local/bin/agy" --help >/dev/null
+
+      - name: 執行任務
+        if: ${{ (github.event_name == 'repository_dispatch' && github.event.client_payload.event_data != 'StatusUpdate') || inputs.event_data != 'StatusUpdate' }}
+        id: agy_task
+        shell: bash
+        env:
+          AGY_MODEL: ${{ env.AGY_MODEL }}
+          AGY_PRINT_TIMEOUT: ${{ env.AGY_PRINT_TIMEOUT }}
+        run: |
+          set -euo pipefail
+
+          RAW_ISSUE_NUMBER='${{ env.ISSUE_NUMBER }}'
+          RAW_COMMENT_ID='${{ env.COMMENT_ID }}'
+          RAW_USER_COMMENT_ID='${{ env.USER_COMMENT_ID }}'
+
+          ISSUE_NUMBER="${RAW_ISSUE_NUMBER%\"}"
+          ISSUE_NUMBER="${ISSUE_NUMBER#\"}"
+          COMMENT_ID="${RAW_COMMENT_ID%\"}"
+          COMMENT_ID="${COMMENT_ID#\"}"
+          USER_COMMENT_ID="${RAW_USER_COMMENT_ID%\"}"
+          USER_COMMENT_ID="${USER_COMMENT_ID#\"}"
+
+          if [[ -z "$COMMENT_ID" || -z "$USER_COMMENT_ID" ]]; then
+            echo "::error::COMMENT_ID or USER_COMMENT_ID is missing"
+            exit 1
+          fi
+
+          mkdir -p "artifacts/${COMMENT_ID}"
+
+          git fetch origin "issue-${ISSUE_NUMBER}" --depth=1
+          git checkout -B "issue-${ISSUE_NUMBER}" "origin/issue-${ISSUE_NUMBER}"
+
+          USER_PROMPT_FILE="artifacts/${USER_COMMENT_ID}/user.md"
+          for attempt in {1..10}; do
+            if [[ -f "$USER_PROMPT_FILE" ]]; then
+              break
+            fi
+            echo "Waiting for $USER_PROMPT_FILE (attempt ${attempt}/10)"
+            git fetch origin "issue-${ISSUE_NUMBER}" --depth=1
+            git reset --hard "origin/issue-${ISSUE_NUMBER}"
+            sleep 2
+          done
+
+          if [[ ! -f "$USER_PROMPT_FILE" ]]; then
+            echo "::error::Missing user prompt file: $USER_PROMPT_FILE"
+            ls -la artifacts || true
+            find artifacts -maxdepth 2 -type f | sort || true
+            exit 1
+          fi
+
+          USER_PROMPT_CONTENT="$(cat "$USER_PROMPT_FILE")"
+
+          PROMPT_FILE="$(mktemp)"
+          cat > "${PROMPT_FILE}" <<PROMPT_EOF
+          請先閱讀 issue.md 與目前 repository 狀態，並完成以下任務：${USER_PROMPT_CONTENT}
+
+          請把最終結果完整寫入 artifacts/${COMMENT_ID}/result.md（繁體中文），並確保檔案可直接作為 issue 回覆內容。
+          PROMPT_EOF
+
+          set +e
+          agy -p "$(cat "${PROMPT_FILE}")" \
+            --model "${AGY_MODEL}" \
+            --dangerously-skip-permissions \
+            --print-timeout "${AGY_PRINT_TIMEOUT}" \
+            --output-format json \
+            > "artifacts/${COMMENT_ID}/output.json" \
+            2> "artifacts/${COMMENT_ID}/error.log"
+          AGY_EXIT=$?
+          set -e
+          rm -f "${PROMPT_FILE}"
+
+          if [[ -s "artifacts/${COMMENT_ID}/error.log" ]]; then
+            cat "artifacts/${COMMENT_ID}/error.log" >&2
+          fi
+
+          AGY_STATUS=""
+          AGY_ERROR=""
+          AGY_RESPONSE=""
+          if [[ -s "artifacts/${COMMENT_ID}/output.json" ]] && jq -e . "artifacts/${COMMENT_ID}/output.json" >/dev/null 2>&1; then
+            AGY_STATUS="$(jq -r '.status // empty' "artifacts/${COMMENT_ID}/output.json")"
+            AGY_ERROR="$(jq -r '.error // empty' "artifacts/${COMMENT_ID}/output.json")"
+            AGY_RESPONSE="$(jq -r '.response // empty' "artifacts/${COMMENT_ID}/output.json")"
+            AGY_DURATION="$(jq -r '.duration_seconds // empty' "artifacts/${COMMENT_ID}/output.json")"
+            AGY_USAGE="$(jq -c '.usage // empty' "artifacts/${COMMENT_ID}/output.json")"
+            echo "AGY summary: exit=${AGY_EXIT}, status=${AGY_STATUS:-unknown}, duration=${AGY_DURATION:-unknown}s, usage=${AGY_USAGE:-none}"
+          else
+            echo "AGY summary: exit=${AGY_EXIT}, output.json missing or non-JSON"
+          fi
+
+          if [[ -n "${AGY_ERROR}" ]]; then
+            printf '%s\n' "${AGY_ERROR}" >> "artifacts/${COMMENT_ID}/error.log"
+          fi
+
+          # 偵測認證失敗，寫入標準標記讓 error-handler-action 觸發 no_auth_message
+          if [[ -s "artifacts/${COMMENT_ID}/error.log" ]] && grep -Eiq '(^Authentication required\.|authentication required|authentication timed out|You are not logged into Antigravity\.|failed to retrieve token|invalid_grant)' "artifacts/${COMMENT_ID}/error.log"; then
+            echo "::error::AGY authentication failed. Please update AGY_OAUTH_TOKEN secret."
+            printf '\nError: No authentication information found.\n' >> "artifacts/${COMMENT_ID}/error.log"
+            exit 1
+          fi
+
+          if [[ ! -s "artifacts/${COMMENT_ID}/result.md" ]]; then
+            if [[ -n "${AGY_RESPONSE}" ]] && [[ "${AGY_STATUS}" == "SUCCESS" || $AGY_EXIT -eq 0 ]]; then
+              printf '%s\n' "${AGY_RESPONSE}" > "artifacts/${COMMENT_ID}/result.md"
+            elif [[ $AGY_EXIT -eq 0 && -z "${AGY_STATUS}" && -s "artifacts/${COMMENT_ID}/output.json" ]]; then
+              {
+                printf '🦞 任務完成（AGY CLI）\n\n'
+                cat "artifacts/${COMMENT_ID}/output.json"
+              } > "artifacts/${COMMENT_ID}/result.md"
+            fi
+          fi
+
+          if [[ -s "artifacts/${COMMENT_ID}/result.md" ]]; then
+            if [[ $AGY_EXIT -ne 0 ]] || [[ -n "${AGY_STATUS}" && "${AGY_STATUS}" != "SUCCESS" ]]; then
+              echo "::warning::AGY exited with code ${AGY_EXIT} (status=${AGY_STATUS:-unknown}), but result.md was generated."
+            fi
+          else
+            if [[ ! -s "artifacts/${COMMENT_ID}/error.log" ]]; then
+              printf 'AGY exited with code %s (status=%s) and produced no result.md\n' "${AGY_EXIT}" "${AGY_STATUS:-unknown}" >> "artifacts/${COMMENT_ID}/error.log"
+            fi
+            echo "::error::AGY failed to generate result.md (exit=${AGY_EXIT}, status=${AGY_STATUS:-unknown})"
+            exit 1
+          fi
+
+      - name: 推送結果
+        if: always()
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+          else
+            git commit -m "Update AGY results for issue #${{ env.ISSUE_NUMBER }}"
+          fi
+          git push origin "issue-${{ env.ISSUE_NUMBER }}" --force
+
+      - name: 任務失敗處理
+        if: failure() && steps.agy_task.conclusion == 'failure'
+        uses: duotify/GitHubClawToolkit/actions/error-handler-action@v1
+        with:
+          output_file: artifacts/${{ env.COMMENT_ID }}/error.log
+          result_file: artifacts/${{ env.COMMENT_ID }}/result.md
+          no_auth_message: |
+            很抱歉，這個任務沒有順利完成。看起來 Antigravity CLI 無法完成個人帳號認證，可能是以下原因：
+            - 尚未設定 `AGY_OAUTH_TOKEN` Secret
+            - `AGY_OAUTH_TOKEN` 已過期、被撤銷或格式不正確（非完整 JSON）
+
+            請通知開發人員在本機使用**個人 Google 帳號（Google OAuth）**重新執行 `agy` 完成登入並匯出憑證，更新 Repository Secret `AGY_OAUTH_TOKEN` 後再試一次。
+          google_quota_exceeded_message: |
+            很抱歉，這個任務沒有順利完成。
+
+            **發生了什麼事？**
+            Google Antigravity 回傳了 429（Too Many Requests）。這表示目前的個人訂閱額度（每 5 小時或每週上限）已暫時用盡，Google 暫時拒絕了這次請求。
+
+            **您現在可以：**
+            - 等待 5 小時滾動額度刷新後，重新指派這個 issue 讓任務重跑一次
+            - 若使用 Google AI Pro / Ultra 並已購買 AI Credits，可設定 Repository Variable `AGY_USE_G1_CREDITS` 為 `true` 啟用超額扣點
+            - 或改選消耗較低的模型（例如 `Gemini 4 Hydrogen (Low)` / `Gemini 4 Hydrogen (Medium)`）後重試
+
+      - name: 執行結果回報
+        if: always()
+        uses: duotify/GitHubClawToolkit/actions/update-comment-action@v1
+        with:
+          issue_number: ${{ env.ISSUE_NUMBER }}
+          comment_id: ${{ env.COMMENT_ID }}
+          message_file: artifacts/${{ env.COMMENT_ID }}/result.md
