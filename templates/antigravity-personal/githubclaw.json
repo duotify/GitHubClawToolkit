@@ -8,6 +8,11 @@
   "support_url": "https://github.com/duotify/GitHubClawToolkit/issues",
   "homepage": "https://learn.duotify.com/courses/githubclaw",
   "requireEnv": ["AGY_OAUTH_TOKEN"],
+  "oauthLoginFlow": {
+    "workflow": "agy-login.yml",
+    "secretName": "AGY_OAUTH_TOKEN",
+    "provider": "google-antigravity"
+  },
   "need_model": true,
   "modelVar": "AGY_MODEL",
   "models": [
