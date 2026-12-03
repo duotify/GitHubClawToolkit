@@ -11,6 +11,6 @@
 1. 在 Telegram 執行 `/templates`，選擇 **Antigravity Personal** 完成安裝。
 2. 安裝完成後點擊 **「🔐 開始登入 Google 帳號」**，等待雲端登入環境啟動（約 15～30 秒）。
 3. 點擊 **「🔗 前往 Google 登入」**，選擇你的**個人 Google 帳號**（如 `@gmail.com`）完成授權。
-4. 複製網頁顯示的授權碼，直接貼回 Telegram 送出（系統會自動刪除你的授權碼訊息並完成設定）。
+4. 複製網頁顯示的授權碼，直接貼回 Telegram 送出（系統會嘗試自動刪除你的授權碼訊息並完成設定）。
 
-> 💡 日後若憑證過期或想更換帳號，直接在 Telegram 輸入 `/agy_login` 重新登入即可。
+> 💡 日後若憑證過期或想更換帳號，在 Telegram 再次執行 `/templates` → 選擇 **Antigravity Personal** 覆蓋安裝，即可點擊 **「🔄 重新登入 Google 帳號」** 重新授權。

@@ -42,33 +42,69 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          python3 - <<'PY'
+          import ipaddress
+          import os
+          import re
+          import sys
+          import urllib.parse
 
-          if ! [[ "${SESSION_ID}" =~ ^[A-Za-z0-9_-]{8,128}$ ]]; then
-            echo "::error::session_id 格式無效"
-            exit 1
-          fi
+          session_id = os.environ.get("SESSION_ID", "").strip()
+          callback_url = os.environ.get("CALLBACK_URL", "").strip()
+          secret_name = (os.environ.get("SECRET_NAME") or "AGY_OAUTH_TOKEN").strip()
+          webhook_secret = os.environ.get("WEBHOOK_SECRET", "")
+          gh_token = os.environ.get("GH_TOKEN", "")
 
-          if ! [[ "${CALLBACK_URL}" =~ ^https://[A-Za-z0-9._:/-]+$ ]] || [[ "${CALLBACK_URL}" == *"?"* ]] || [[ "${CALLBACK_URL}" == *"#"* ]]; then
-            echo "::error::callback_url 格式無效（必須為 https:// 且不可含查詢參數）"
-            exit 1
-          fi
+          if not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", session_id):
+              print("::error::session_id 格式無效", file=sys.stderr)
+              sys.exit(1)
 
-          if ! [[ "${SECRET_NAME}" =~ ^[A-Z][A-Z0-9_]{1,63}$ ]]; then
-            echo "::error::secret_name 格式無效"
-            exit 1
-          fi
+          if not callback_url or any(ch.isspace() or ord(ch) < 32 for ch in callback_url):
+              print("::error::callback_url 不可包含空白或控制字元", file=sys.stderr)
+              sys.exit(1)
 
-          if [[ -z "${WEBHOOK_SECRET:-}" ]]; then
-            echo "::error::缺少 TELEGRAM_WEBHOOK_SECRET，無法驗證回呼請求"
-            exit 1
-          fi
+          parsed = urllib.parse.urlparse(callback_url)
+          host = (parsed.hostname or "").strip().lower()
+          path_norm = parsed.path.rstrip("/")
+          if (
+              parsed.scheme != "https"
+              or not host
+              or parsed.username
+              or parsed.password
+              or parsed.query
+              or parsed.fragment
+              or any(seg == ".." for seg in parsed.path.split("/"))
+              or path_norm != "/api/agy-auth"
+          ):
+              print("::error::callback_url 格式無效（必須為 https://<host>/api/agy-auth）", file=sys.stderr)
+              sys.exit(1)
 
-          if [[ -z "${GH_TOKEN:-}" ]]; then
-            echo "::error::缺少 CLAW_SYS_GITHUB_TOKEN，無法自動寫入 Repository Secret"
-            exit 1
-          fi
+          if host in ("localhost", "localhost.localdomain") or host.endswith((".local", ".internal", ".localhost")):
+              print("::error::callback_url 不可指向內部主機", file=sys.stderr)
+              sys.exit(1)
 
-          echo "✅ 輸入參數與環境憑證驗證通過"
+          try:
+              ip = ipaddress.ip_address(host)
+              if not ip.is_global:
+                  print("::error::callback_url 不可指向非公開 IP 位址", file=sys.stderr)
+                  sys.exit(1)
+          except ValueError:
+              pass
+
+          if not re.fullmatch(r"AGY_[A-Z0-9_]{1,59}", secret_name):
+              print("::error::secret_name 格式無效（僅允許 AGY_ 開頭的 Secret 名稱）", file=sys.stderr)
+              sys.exit(1)
+
+          if not webhook_secret:
+              print("::error::缺少 TELEGRAM_WEBHOOK_SECRET，無法驗證回呼請求", file=sys.stderr)
+              sys.exit(1)
+
+          if not gh_token:
+              print("::error::缺少 CLAW_SYS_GITHUB_TOKEN，無法自動寫入 Repository Secret", file=sys.stderr)
+              sys.exit(1)
+
+          print("✅ 輸入參數與環境憑證驗證通過", flush=True)
+          PY
 
       - name: 安裝 Antigravity CLI
         id: install_agy
@@ -118,9 +154,14 @@ jobs:
               r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]"
           )
           BOX_URL_RE = re.compile(
-              r"Open the URL below in your browser:\s*─+\s*(.*?)\s*─+",
+              r"Open the URL below in your browser:\s*[─-]{3,}\s*(.*?)\s*[─-]{3,}",
               re.S,
           )
+          AUTH_PROMPT_SECTION_RE = re.compile(
+              r"Open the URL below in your browser:(.*?)(?:authorization code|enter code)",
+              re.S | re.I,
+          )
+          GOOGLE_AUTH_URL_RE = re.compile(r"https://accounts\.google\.com/o/oauth2/auth\?\S+")
           CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 
           SESSION_ID = os.environ["SESSION_ID"].strip()
@@ -131,36 +172,78 @@ jobs:
           REPORTED_MARKER = os.environ.get("REPORTED_MARKER", "/tmp/agy_result_reported")
 
 
+          class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+              """禁止跟隨 3xx 重導向，防止將 X-Agy-Auth-Secret 轉送至第三方主機。"""
+
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  raise urllib.error.HTTPError(
+                      newurl,
+                      code,
+                      f"HTTP redirects are disabled ({code})",
+                      headers,
+                      fp,
+                  )
+
+
+          HTTP_OPENER = urllib.request.build_opener(NoRedirectHandler())
+
+
           def strip_ansi(text: str) -> str:
               return ANSI_RE.sub("", text)
 
 
-          def drain_pty(master_fd: int, buf: bytearray, timeout: float = 0.2) -> None:
-              while True:
-                  ready, _, _ = select.select([master_fd], [], [], timeout)
+          def drain_pty(
+              master_fd: int,
+              buf: bytearray | None,
+              timeout: float = 0.2,
+              max_duration: float = 0.5,
+              max_bytes: int = 65536,
+          ) -> None:
+              deadline = time.monotonic() + max_duration
+              total_read = 0
+              cur_timeout = timeout
+
+              while total_read < max_bytes:
+                  remaining = deadline - time.monotonic()
+                  if remaining <= 0:
+                      break
+                  ready, _, _ = select.select([master_fd], [], [], min(cur_timeout, remaining))
                   if not ready:
                       break
                   try:
-                      chunk = os.read(master_fd, 8192)
+                      chunk = os.read(master_fd, min(8192, max_bytes - total_read))
                   except OSError:
                       break
                   if not chunk:
                       break
-                  buf.extend(chunk)
-                  timeout = 0.05
+                  total_read += len(chunk)
+                  if buf is not None:
+                      buf.extend(chunk)
+                  cur_timeout = 0.05
+
+
+          def is_valid_google_auth_url(url: str) -> bool:
+              return (
+                  url.startswith("https://accounts.google.com/o/oauth2/auth?")
+                  and "code_challenge=" in url
+                  and "state=" in url
+              )
 
 
           def extract_auth_url(clean_text: str) -> str | None:
               match = BOX_URL_RE.search(clean_text)
-              if not match:
-                  return None
-              url = re.sub(r"\s+", "", match.group(1))
-              if (
-                  url.startswith("https://accounts.google.com/o/oauth2/auth?")
-                  and "code_challenge=" in url
-                  and "state=" in url
-              ):
-                  return url
+              if match:
+                  inner = re.sub(r"[│─\s]+", "", match.group(1))
+                  if is_valid_google_auth_url(inner):
+                      return inner
+
+              section_match = AUTH_PROMPT_SECTION_RE.search(clean_text)
+              if section_match:
+                  collapsed = re.sub(r"[│─\s]+", "", section_match.group(1))
+                  url_match = GOOGLE_AUTH_URL_RE.search(collapsed)
+                  if url_match and is_valid_google_auth_url(url_match.group(0)):
+                      return url_match.group(0)
+
               return None
 
 
@@ -186,15 +269,26 @@ jobs:
 
               req = urllib.request.Request(url, data=data, headers=headers, method=method.upper())
               try:
-                  with urllib.request.urlopen(req, timeout=timeout) as resp:
+                  with HTTP_OPENER.open(req, timeout=timeout) as resp:
                       raw = resp.read().decode("utf-8", errors="replace")
-                      return resp.status, (json.loads(raw) if raw.strip() else {})
+                      if not raw.strip():
+                          return resp.status, {}
+                      try:
+                          parsed = json.loads(raw)
+                      except json.JSONDecodeError:
+                          parsed = {}
+                      return resp.status, parsed if isinstance(parsed, dict) else {}
               except urllib.error.HTTPError as exc:
-                  raw = exc.read().decode("utf-8", errors="replace")
                   try:
-                      parsed = json.loads(raw) if raw.strip() else {}
+                      raw = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
+                  except OSError:
+                      raw = ""
+                  try:
+                      parsed = json.loads(raw) if raw.strip() else {"error": str(exc.reason or "")}
                   except json.JSONDecodeError:
-                      parsed = {"error": raw.strip()}
+                      parsed = {"error": raw.strip() or str(exc.reason or "")}
+                  if not isinstance(parsed, dict):
+                      parsed = {}
                   return exc.code, parsed
 
 
@@ -219,19 +313,30 @@ jobs:
 
               for attempt in range(3):
                   try:
-                      status, _ = api_request("POST", "result", body=payload)
+                      status, resp = api_request("POST", "result", body=payload)
                       if 200 <= status < 300:
                           mark_reported()
                           return
+                      print(
+                          f"回報登入結果嘗試 {attempt + 1} 收到非 2xx 回應：HTTP {status} ({resp.get('error', '')})",
+                          file=sys.stderr,
+                      )
                   except Exception as exc:
                       print(f"回報登入結果嘗試 {attempt + 1} 失敗：{exc}", file=sys.stderr)
                   time.sleep(1.5)
-              mark_reported()
+
+              if ok:
+                  # 憑證已成功寫入 GitHub Secret，避免 Step 4 誤送出失敗通知
+                  print(
+                      "::warning::Repository Secret 已寫入成功，但回報 Telegram 狀態失敗。",
+                      file=sys.stderr,
+                  )
+                  mark_reported()
 
 
           def post_auth_url(auth_url: str) -> str:
               last_error = ""
-              for attempt in range(3):
+              for _ in range(3):
                   try:
                       status, resp = api_request(
                           "POST",
@@ -243,7 +348,7 @@ jobs:
                       if 200 <= status < 300:
                           return "ok"
                       last_error = f"HTTP {status}: {resp.get('error', '')}"
-                      if 400 <= status < 500:
+                      if 400 <= status < 500 and status != 429:
                           break
                   except Exception as exc:
                       last_error = str(exc)
@@ -251,12 +356,12 @@ jobs:
               raise RuntimeError(f"傳送 Google 登入網址至 Worker 失敗（{last_error}）")
 
 
-          def poll_authorization_code(master_fd: int, buf: bytearray, proc: subprocess.Popen) -> tuple[str, str]:
+          def poll_authorization_code(master_fd: int, proc: subprocess.Popen) -> tuple[str, str]:
               deadline = time.time() + 360
               consecutive_errors = 0
 
               while time.time() < deadline:
-                  drain_pty(master_fd, buf, timeout=0.05)
+                  drain_pty(master_fd, None, timeout=0.05)
                   if proc.poll() is not None:
                       raise RuntimeError("agy 登入程序已提前結束")
 
@@ -275,6 +380,22 @@ jobs:
                       time.sleep(2.0)
                       continue
 
+                  if status_code in (401, 403):
+                      raise RuntimeError(
+                          f"Worker 驗證失敗（HTTP {status_code}），請檢查 TELEGRAM_WEBHOOK_SECRET 是否與 Worker 一致。"
+                      )
+
+                  if status_code == 429:
+                      consecutive_errors += 1
+                      print(
+                          f"Worker 回傳速率限制 HTTP 429（{consecutive_errors}/10）",
+                          file=sys.stderr,
+                      )
+                      if consecutive_errors >= 10:
+                          raise RuntimeError("Worker 持續回傳 HTTP 429，請稍後重試。")
+                      time.sleep(min(10.0, 2.0 * consecutive_errors))
+                      continue
+
                   if status_code >= 500:
                       consecutive_errors += 1
                       print(f"Worker 回傳伺服器錯誤 HTTP {status_code}（{consecutive_errors}/10）", file=sys.stderr)
@@ -283,7 +404,6 @@ jobs:
                       time.sleep(2.0)
                       continue
 
-                  consecutive_errors = 0
                   state = str(data.get("status") or "").strip().lower()
 
                   if status_code in (404, 410) or state == "expired":
@@ -291,6 +411,11 @@ jobs:
 
                   if state == "cancelled" or status_code == 409:
                       return "cancelled", ""
+
+                  if 400 <= status_code < 500:
+                      raise RuntimeError(f"Worker 回傳請求錯誤（HTTP {status_code}），請重新開始登入。")
+
+                  consecutive_errors = 0
 
                   if state == "ready":
                       raw_code = data.get("code")
@@ -327,6 +452,8 @@ jobs:
                   env = {
                       "PATH": os.environ.get("PATH", ""),
                       "HOME": tmp_home,
+                      "LANG": "C.UTF-8",
+                      "LC_ALL": "C.UTF-8",
                       "TERM": "xterm-256color",
                       "SSH_CONNECTION": "127.0.0.1 54321 127.0.0.1 22",
                       "SSH_TTY": "/dev/pts/0",
@@ -366,6 +493,9 @@ jobs:
                               if auth_url:
                                   break
                           if proc.poll() is not None:
+                              drain_pty(master_fd, buf, timeout=0.2)
+                              clean = strip_ansi(buf.decode("utf-8", errors="replace"))
+                              auth_url = extract_auth_url(clean)
                               break
 
                       if not auth_url:
@@ -373,17 +503,17 @@ jobs:
                           report_result(False, error="無法取得 Google OAuth 授權連結，請稍後重試。")
                           return 1
 
-                      print("已產生 Google OAuth 授權連結，正在傳送至 Telegram...")
+                      print("已產生 Google OAuth 授權連結，正在傳送至 Telegram...", flush=True)
                       if post_auth_url(auth_url) == "cancelled":
-                          print("工作階段已於送出連結前取消，結束執行。")
+                          print("工作階段已於送出連結前取消，結束執行。", flush=True)
                           mark_reported()
                           return 0
 
                       # 2. 輪詢等待使用者透過 Telegram 貼上授權碼
-                      print("正在等待使用者貼回授權碼...")
-                      poll_status, code = poll_authorization_code(master_fd, buf, proc)
+                      print("正在等待使用者貼回授權碼...", flush=True)
+                      poll_status, code = poll_authorization_code(master_fd, proc)
                       if poll_status == "cancelled":
-                          print("使用者已取消登入，結束執行。")
+                          print("使用者已取消登入，結束執行。", flush=True)
                           mark_reported()
                           return 0
 
@@ -414,16 +544,32 @@ jobs:
                               return 1
 
                           if os.path.exists(token_path) and os.path.getsize(token_path) > 0:
-                              with open(token_path, "r", encoding="utf-8") as token_file:
-                                  raw_token = token_file.read()
-                              parsed = json.loads(raw_token)
+                              try:
+                                  with open(token_path, "r", encoding="utf-8") as token_file:
+                                      candidate_raw = token_file.read()
+                                  parsed = json.loads(candidate_raw)
+                              except (OSError, json.JSONDecodeError):
+                                  time.sleep(0.1)
+                                  continue
+
                               token_obj = parsed.get("token") if isinstance(parsed, dict) else None
                               if isinstance(token_obj, dict) and token_obj.get("refresh_token"):
+                                  raw_token = candidate_raw
                                   token_data = parsed
                                   break
 
-                          if proc.poll() is not None and not os.path.exists(token_path):
-                              break
+                          if proc.poll() is not None:
+                              drain_pty(master_fd, buf, timeout=0.2)
+                              clean = strip_ansi(buf.decode("utf-8", errors="replace"))
+                              if "Got an error:" in clean:
+                                  print("ERROR: agy 換發 OAuth 憑證失敗（Got an error）", file=sys.stderr)
+                                  report_result(
+                                      False,
+                                      error="Google 授權碼驗證失敗（可能過期、已使用或貼錯），請重新開始登入。",
+                                  )
+                                  return 1
+                              if not os.path.exists(token_path):
+                                  break
 
                       if token_data is None:
                           print("ERROR: 等待產生 antigravity-oauth-token 逾時或失敗", file=sys.stderr)
@@ -441,7 +587,7 @@ jobs:
 
                       # 5. 透過 stdin 安全寫入 Repository Secret
                       save_github_secret(raw_token)
-                      print(f"✅ 已成功將憑證寫入 Repository Secret：{SECRET_NAME}")
+                      print(f"✅ 已成功將憑證寫入 Repository Secret：{SECRET_NAME}", flush=True)
                       report_result(True, email=email)
                       return 0
 
@@ -467,9 +613,11 @@ jobs:
               raise SystemExit(main())
           PY
 
-      - name: 失敗時補充回報狀態
-        if: failure()
+      - name: 失敗或取消時補充回報狀態
+        if: (failure() || cancelled()) && steps.validate.outcome == 'success'
         shell: bash
+        env:
+          JOB_STATUS: ${{ job.status }}
         run: |
           set -euo pipefail
           if [[ -f "${REPORTED_MARKER}" ]]; then
@@ -481,19 +629,37 @@ jobs:
           python3 - <<'PY'
           import json
           import os
+          import urllib.error
           import urllib.request
+
+          class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  raise urllib.error.HTTPError(
+                      newurl,
+                      code,
+                      f"HTTP redirects are disabled ({code})",
+                      headers,
+                      fp,
+                  )
 
           callback_url = os.environ["CALLBACK_URL"].strip().rstrip("/")
           session_id = os.environ["SESSION_ID"].strip()
           secret_name = (os.environ.get("SECRET_NAME") or "AGY_OAUTH_TOKEN").strip()
           webhook_secret = os.environ["WEBHOOK_SECRET"]
+          job_status = os.environ.get("JOB_STATUS", "").strip().lower()
+
+          error_msg = (
+              "雲端登入流程已取消或逾時，請重新開始登入。"
+              if job_status == "cancelled"
+              else "雲端登入環境執行失敗，請查看 GitHub Actions 紀錄後重試。"
+          )
 
           body = json.dumps(
               {
                   "session_id": session_id,
                   "ok": False,
                   "secret_name": secret_name,
-                  "error": "雲端登入環境執行失敗，請查看 GitHub Actions 紀錄後重試。",
+                  "error": error_msg,
               },
               ensure_ascii=False,
           ).encode("utf-8")
@@ -507,8 +673,9 @@ jobs:
               },
               method="POST",
           )
+          opener = urllib.request.build_opener(NoRedirectHandler())
           try:
-              with urllib.request.urlopen(req, timeout=10):
+              with opener.open(req, timeout=10):
                   pass
           except Exception:
               pass
