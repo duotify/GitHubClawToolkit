@@ -91,6 +91,16 @@ jobs:
           COMMENT_ID="${COMMENT_ID#\"}"
           export COMMENT_ID
 
+          # 重跑同一個 comment_id 時先清除舊產出，避免前置步驟失敗時誤貼前次成功報告
+          if [[ -n "${COMMENT_ID}" ]]; then
+            mkdir -p "artifacts/${COMMENT_ID}"
+            rm -f \
+              "artifacts/${COMMENT_ID}/result.md" \
+              "artifacts/${COMMENT_ID}/result.partial.md" \
+              "artifacts/${COMMENT_ID}/output.json" \
+              "artifacts/${COMMENT_ID}/error.log"
+          fi
+
           record_auth_error() {
             local message="$1"
             if [[ -n "${COMMENT_ID}" ]]; then
@@ -165,13 +175,54 @@ jobs:
           PY
 
       - name: Install Antigravity CLI
+        id: agy_install
         if: ${{ (github.event_name == 'repository_dispatch' && github.event.client_payload.event_data != 'StatusUpdate') || (github.event_name == 'workflow_dispatch' && inputs.event_data != 'StatusUpdate') }}
         shell: bash
         run: |
           set -euo pipefail
-          curl -fsSL https://antigravity.google/cli/install.sh | bash
+
+          RAW_COMMENT_ID="${COMMENT_ID:-}"
+          COMMENT_ID="${RAW_COMMENT_ID%\"}"
+          COMMENT_ID="${COMMENT_ID#\"}"
+
+          if [[ -n "${COMMENT_ID}" ]]; then
+            mkdir -p "artifacts/${COMMENT_ID}"
+            rm -f \
+              "artifacts/${COMMENT_ID}/result.md" \
+              "artifacts/${COMMENT_ID}/result.partial.md" \
+              "artifacts/${COMMENT_ID}/output.json" \
+              "artifacts/${COMMENT_ID}/error.log"
+          fi
+
+          INSTALL_LOG="$(mktemp)"
+          set +e
+          (
+            set -euo pipefail
+            curl -fsSL https://antigravity.google/cli/install.sh | bash
+            "${HOME}/.local/bin/agy" --help >/dev/null
+          ) > "${INSTALL_LOG}" 2>&1
+          INSTALL_EXIT=$?
+          set -e
+
+          if [[ -s "${INSTALL_LOG}" ]]; then
+            cat "${INSTALL_LOG}"
+          fi
+
+          if [[ $INSTALL_EXIT -ne 0 ]]; then
+            if [[ -n "${COMMENT_ID}" ]]; then
+              mkdir -p "artifacts/${COMMENT_ID}"
+              {
+                printf 'Failed to install Antigravity CLI (exit code: %s)\n' "${INSTALL_EXIT}"
+                cat "${INSTALL_LOG}"
+              } > "artifacts/${COMMENT_ID}/error.log"
+            fi
+            rm -f "${INSTALL_LOG}"
+            echo "::error::Failed to install Antigravity CLI (exit code: ${INSTALL_EXIT})"
+            exit "${INSTALL_EXIT}"
+          fi
+
+          rm -f "${INSTALL_LOG}"
           echo "${HOME}/.local/bin" >> "$GITHUB_PATH"
-          "${HOME}/.local/bin/agy" --help >/dev/null
 
       - name: 執行任務
         if: ${{ (github.event_name == 'repository_dispatch' && github.event.client_payload.event_data != 'StatusUpdate') || (github.event_name == 'workflow_dispatch' && inputs.event_data != 'StatusUpdate') }}
@@ -312,7 +363,7 @@ jobs:
           fi
 
       - name: 任務失敗處理
-        if: failure() && (steps.agy_auth.conclusion == 'failure' || steps.agy_task.conclusion == 'failure')
+        if: failure() && (steps.agy_auth.conclusion == 'failure' || steps.agy_install.conclusion == 'failure' || steps.agy_task.conclusion == 'failure')
         uses: duotify/GitHubClawToolkit/actions/error-handler-action@v1
         with:
           output_file: artifacts/${{ env.COMMENT_ID }}/error.log
@@ -348,15 +399,55 @@ jobs:
         if: always()
         shell: bash
         run: |
+          set -euo pipefail
+
+          RAW_ISSUE_NUMBER="${ISSUE_NUMBER:-}"
+          ISSUE_NUMBER="${RAW_ISSUE_NUMBER%\"}"
+          ISSUE_NUMBER="${ISSUE_NUMBER#\"}"
+          BRANCH="issue-${ISSUE_NUMBER}"
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
           if git diff --cached --quiet; then
             echo "No changes to commit"
-          else
-            git commit -m "Update AGY results for issue #${{ env.ISSUE_NUMBER }}"
+            exit 0
           fi
-          git push origin "HEAD:issue-${{ env.ISSUE_NUMBER }}" --force
+
+          git checkout -B "${BRANCH}"
+          git commit -m "Update AGY results for issue #${ISSUE_NUMBER}"
+
+          for attempt in {1..5}; do
+            if git push origin "HEAD:${BRANCH}"; then
+              echo "Successfully pushed ${BRANCH} on attempt ${attempt}"
+              exit 0
+            fi
+
+            echo "Push rejected (attempt ${attempt}/5); fetching remote ${BRANCH} and integrating changes..."
+            if [[ "$(git rev-parse --is-shallow-repository)" == "true" ]]; then
+              git fetch --unshallow origin "+refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}" \
+                || git fetch origin "+refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}"
+            else
+              git fetch origin "+refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}"
+            fi
+
+            if git rebase -X theirs "origin/${BRANCH}"; then
+              continue
+            fi
+
+            echo "::warning::Rebase conflict on attempt ${attempt}/5; falling back to merge..."
+            git rebase --abort || true
+            if git merge --no-edit -X ours "origin/${BRANCH}"; then
+              continue
+            fi
+
+            echo "::error::Failed to integrate remote changes on ${BRANCH} without force push"
+            git merge --abort || true
+            exit 1
+          done
+
+          echo "::error::Failed to push ${BRANCH} after 5 attempts without force push"
+          exit 1
 
       - name: 執行結果回報
         if: always()
