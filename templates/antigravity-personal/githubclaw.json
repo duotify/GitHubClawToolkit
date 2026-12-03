@@ -1,13 +1,12 @@
 {
   "name": "Antigravity Personal",
   "tagline": "在 GitHub Actions 使用 Antigravity CLI（個人訂閱額度）",
-  "description": "Antigravity Personal 範本提供在 GitHub Actions 以 Headless Mode（agy -p）執行 Antigravity CLI 的設定，透過個人 Google 帳號 OAuth Token 使用個人訂閱額度（Free、Google AI Pro 或 Google AI Ultra），不需設定 GCP 專案。",
+  "description": "Antigravity Personal 範本提供在 GitHub Actions 以 Headless Mode（agy -p）執行 Antigravity CLI 的設定，直接透過 Telegram 登入個人 Google 帳號使用個人訂閱額度（Free、Google AI Plus、Google AI Pro 或 Google AI Ultra），不需設定 GCP 專案。",
   "category": "ai",
   "tags": ["antigravity", "agy", "personal", "github-actions", "template"],
   "version": "1.0.0",
   "support_url": "https://github.com/duotify/GitHubClawToolkit/issues",
   "homepage": "https://learn.duotify.com/courses/githubclaw",
-  "requireEnv": ["AGY_OAUTH_TOKEN"],
   "oauthLoginFlow": {
     "workflow": "agy-login.yml",
     "secretName": "AGY_OAUTH_TOKEN",

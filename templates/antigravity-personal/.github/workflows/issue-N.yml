@@ -370,10 +370,10 @@ jobs:
           result_file: artifacts/${{ env.COMMENT_ID }}/result.md
           no_auth_message: |
             很抱歉，這個任務沒有順利完成。看起來 Antigravity CLI 無法完成個人帳號認證，可能是以下原因：
-            - 尚未設定 `AGY_OAUTH_TOKEN` Secret
-            - `AGY_OAUTH_TOKEN` 已過期、被撤銷或格式不正確（非完整 JSON）
+            - 尚未完成個人 Google 帳號登入
+            - 個人帳號憑證已過期或被撤銷
 
-            請通知開發人員在本機使用**個人 Google 帳號（Google OAuth）**重新執行 `agy` 完成登入並匯出憑證，更新 Repository Secret `AGY_OAUTH_TOKEN` 後再試一次。
+            請在 Telegram 直接輸入 `/agy_login` 重新登入個人 Google 帳號後再試一次。
           google_quota_exceeded_message: |
             很抱歉，這個任務沒有順利完成。
 
@@ -381,7 +381,7 @@ jobs:
             Google Antigravity 回傳了 429（Too Many Requests）。這表示目前的個人訂閱額度（每 5 小時或每週上限）已暫時用盡，Google 暫時拒絕了這次請求。
 
             **您現在可以：**
-            - 本機執行 `agy usage`（或在 `agy` 內輸入 `/usage`）確認剩餘額度與重置時間，等待額度刷新後重新指派此 issue
+            - 等待個人訂閱額度刷新後重新指派此 issue
             - 若使用 Google AI Pro / Ultra 並已購買 AI Credits，可設定 Repository Variable `AGY_USE_G1_CREDITS` 為 `true` 啟用超額扣點
             - 或改選消耗較低的模型（例如 `Gemini 4 Hydrogen (Low)` / `Gemini 4 Hydrogen (Medium)`）後重試
           rate_limit_message: |
@@ -391,7 +391,7 @@ jobs:
             Antigravity 服務回傳了 429（速率限制 / 配額耗盡）。這表示目前的個人訂閱額度（每 5 小時或每週上限）可能已暫時用盡，系統暫時拒絕了這次請求。
 
             **您現在可以：**
-            - 本機執行 `agy usage`（或在 `agy` 內輸入 `/usage`）確認剩餘額度與重置時間，等待額度刷新後重新指派此 issue
+            - 等待個人訂閱額度刷新後重新指派此 issue
             - 若使用 Google AI Pro / Ultra 並已購買 AI Credits，可設定 Repository Variable `AGY_USE_G1_CREDITS` 為 `true` 啟用超額扣點
             - 或改選消耗較低的模型（例如 `Gemini 4 Hydrogen (Low)` / `Gemini 4 Hydrogen (Medium)`）後重試
 
