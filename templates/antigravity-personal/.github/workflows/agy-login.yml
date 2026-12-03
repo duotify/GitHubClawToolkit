@@ -1,0 +1,526 @@
+name: '🔐 Antigravity 個人帳號登入'
+run-name: "🔐 Antigravity 個人帳號登入 | session:${{ inputs.session_id }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      session_id:
+        description: '登入工作階段 ID'
+        required: true
+        type: string
+      callback_url:
+        description: 'Worker API 回呼基底網址（/api/agy-auth）'
+        required: true
+        type: string
+      secret_name:
+        description: '要寫入的 GitHub Secret 名稱'
+        required: false
+        default: 'AGY_OAUTH_TOKEN'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "agy-login-${{ github.repository }}"
+  cancel-in-progress: true
+
+jobs:
+  login:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SESSION_ID: ${{ inputs.session_id }}
+      CALLBACK_URL: ${{ inputs.callback_url }}
+      SECRET_NAME: ${{ inputs.secret_name || 'AGY_OAUTH_TOKEN' }}
+      WEBHOOK_SECRET: ${{ secrets.TELEGRAM_WEBHOOK_SECRET }}
+      GH_TOKEN: ${{ secrets.CLAW_SYS_GITHUB_TOKEN }}
+      REPORTED_MARKER: /tmp/agy_result_reported
+    steps:
+      - name: 驗證輸入參數與憑證
+        id: validate
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if ! [[ "${SESSION_ID}" =~ ^[A-Za-z0-9_-]{8,128}$ ]]; then
+            echo "::error::session_id 格式無效"
+            exit 1
+          fi
+
+          if ! [[ "${CALLBACK_URL}" =~ ^https://[A-Za-z0-9._:/-]+$ ]] || [[ "${CALLBACK_URL}" == *"?"* ]] || [[ "${CALLBACK_URL}" == *"#"* ]]; then
+            echo "::error::callback_url 格式無效（必須為 https:// 且不可含查詢參數）"
+            exit 1
+          fi
+
+          if ! [[ "${SECRET_NAME}" =~ ^[A-Z][A-Z0-9_]{1,63}$ ]]; then
+            echo "::error::secret_name 格式無效"
+            exit 1
+          fi
+
+          if [[ -z "${WEBHOOK_SECRET:-}" ]]; then
+            echo "::error::缺少 TELEGRAM_WEBHOOK_SECRET，無法驗證回呼簽章"
+            exit 1
+          fi
+
+          if [[ -z "${GH_TOKEN:-}" ]]; then
+            echo "::error::缺少 CLAW_SYS_GITHUB_TOKEN，無法自動寫入 Repository Secret"
+            exit 1
+          fi
+
+          echo "✅ 輸入參數與環境憑證驗證通過"
+
+      - name: 安裝 Antigravity CLI
+        id: install_agy
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.local/bin:$HOME/.antigravity/bin:$PATH"
+          if ! command -v agy >/dev/null 2>&1; then
+            echo "正在安裝 Antigravity CLI..."
+            curl -fsSL https://antigravity.google/cli/install.sh | bash
+            export PATH="$HOME/.local/bin:$HOME/.antigravity/bin:$PATH"
+          fi
+
+          if ! command -v agy >/dev/null 2>&1; then
+            echo "::error::安裝後仍找不到 agy 指令"
+            exit 1
+          fi
+
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.antigravity/bin" >> "$GITHUB_PATH"
+          echo "✅ Antigravity CLI 已就緒：$(agy --version 2>/dev/null || echo 'installed')"
+
+      - name: 執行遠端 Google OAuth 登入並寫入 Secret
+        id: run_login
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -f "${REPORTED_MARKER}"
+          python3 - <<'PY'
+          import fcntl
+          import hashlib
+          import hmac
+          import json
+          import os
+          import pty
+          import re
+          import select
+          import struct
+          import subprocess
+          import sys
+          import tempfile
+          import termios
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          ANSI_RE = re.compile(
+              r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]"
+          )
+          BOX_URL_RE = re.compile(
+              r"Open the URL below in your browser:\s*─+\s*(.*?)\s*─+",
+              re.S,
+          )
+          CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+          SESSION_ID = os.environ["SESSION_ID"].strip()
+          CALLBACK_URL = os.environ["CALLBACK_URL"].strip().rstrip("/")
+          SECRET_NAME = (os.environ.get("SECRET_NAME") or "AGY_OAUTH_TOKEN").strip()
+          WEBHOOK_SECRET = os.environ["WEBHOOK_SECRET"]
+          REPO = os.environ["GITHUB_REPOSITORY"].strip()
+          REPORTED_MARKER = os.environ.get("REPORTED_MARKER", "/tmp/agy_result_reported")
+
+
+          def strip_ansi(text: str) -> str:
+              return ANSI_RE.sub("", text)
+
+
+          def drain_pty(master_fd: int, buf: bytearray, timeout: float = 0.2) -> None:
+              while True:
+                  ready, _, _ = select.select([master_fd], [], [], timeout)
+                  if not ready:
+                      break
+                  try:
+                      chunk = os.read(master_fd, 8192)
+                  except OSError:
+                      break
+                  if not chunk:
+                      break
+                  buf.extend(chunk)
+                  timeout = 0.05
+
+
+          def extract_auth_url(clean_text: str) -> str | None:
+              match = BOX_URL_RE.search(clean_text)
+              if not match:
+                  return None
+              url = re.sub(r"\s+", "", match.group(1))
+              if (
+                  url.startswith("https://accounts.google.com/o/oauth2/auth?")
+                  and "code_challenge=" in url
+                  and "state=" in url
+              ):
+                  return url
+              return None
+
+
+          def sign_request(method: str, endpoint: str, session_id: str, secret: str) -> str:
+              payload = f"{method.upper()}:{endpoint}:{session_id}".encode("utf-8")
+              return hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+
+
+          def api_request(
+              method: str,
+              endpoint: str,
+              body: dict | None = None,
+              query: dict | None = None,
+              timeout: float = 15.0,
+          ) -> tuple[int, dict]:
+              url = f"{CALLBACK_URL}/{endpoint.lstrip('/')}"
+              if query:
+                  url = f"{url}?{urllib.parse.urlencode(query)}"
+
+              data = None
+              headers = {
+                  "User-Agent": "GitHubClaw-AgyAuth/1.0",
+                  "X-Agy-Auth-Signature": sign_request(method, endpoint, SESSION_ID, WEBHOOK_SECRET),
+              }
+              if body is not None:
+                  data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+                  headers["Content-Type"] = "application/json"
+
+              req = urllib.request.Request(url, data=data, headers=headers, method=method.upper())
+              try:
+                  with urllib.request.urlopen(req, timeout=timeout) as resp:
+                      raw = resp.read().decode("utf-8", errors="replace")
+                      return resp.status, (json.loads(raw) if raw.strip() else {})
+              except urllib.error.HTTPError as exc:
+                  raw = exc.read().decode("utf-8", errors="replace")
+                  try:
+                      parsed = json.loads(raw) if raw.strip() else {}
+                  except json.JSONDecodeError:
+                      parsed = {"error": raw.strip()}
+                  return exc.code, parsed
+
+
+          def mark_reported() -> None:
+              try:
+                  with open(REPORTED_MARKER, "w", encoding="utf-8") as marker:
+                      marker.write("reported\n")
+              except OSError:
+                  pass
+
+
+          def report_result(ok: bool, email: str = "", error: str = "") -> None:
+              payload = {
+                  "session_id": SESSION_ID,
+                  "ok": ok,
+                  "secret_name": SECRET_NAME,
+              }
+              if email:
+                  payload["email"] = email
+              if error:
+                  payload["error"] = error
+
+              for attempt in range(3):
+                  try:
+                      status, _ = api_request("POST", "result", body=payload)
+                      if 200 <= status < 300:
+                          mark_reported()
+                          return
+                  except Exception as exc:
+                      print(f"回報登入結果嘗試 {attempt + 1} 失敗：{exc}", file=sys.stderr)
+                  time.sleep(1.5)
+              mark_reported()
+
+
+          def post_auth_url(auth_url: str) -> str:
+              last_error = ""
+              for attempt in range(3):
+                  try:
+                      status, resp = api_request(
+                          "POST",
+                          "url",
+                          body={"session_id": SESSION_ID, "auth_url": auth_url},
+                      )
+                      if status == 409 or resp.get("status") == "cancelled":
+                          return "cancelled"
+                      if 200 <= status < 300:
+                          return "ok"
+                      last_error = f"HTTP {status}: {resp.get('error', '')}"
+                      if 400 <= status < 500:
+                          break
+                  except Exception as exc:
+                      last_error = str(exc)
+                  time.sleep(1.5)
+              raise RuntimeError(f"傳送 Google 登入網址至 Worker 失敗（{last_error}）")
+
+
+          def poll_authorization_code(master_fd: int, buf: bytearray, proc: subprocess.Popen) -> tuple[str, str]:
+              deadline = time.time() + 360
+              consecutive_errors = 0
+
+              while time.time() < deadline:
+                  drain_pty(master_fd, buf, timeout=0.05)
+                  if proc.poll() is not None:
+                      raise RuntimeError("agy 登入程序已提前結束")
+
+                  try:
+                      status_code, data = api_request(
+                          "GET",
+                          "code",
+                          query={"session_id": SESSION_ID},
+                          timeout=15.0,
+                      )
+                  except Exception as exc:
+                      consecutive_errors += 1
+                      print(f"輪詢授權碼網路錯誤（{consecutive_errors}/10）：{exc}", file=sys.stderr)
+                      if consecutive_errors >= 10:
+                          raise RuntimeError("與 Worker 通訊連續失敗，無法取得授權碼")
+                      time.sleep(2.0)
+                      continue
+
+                  if status_code >= 500:
+                      consecutive_errors += 1
+                      print(f"Worker 回傳伺服器錯誤 HTTP {status_code}（{consecutive_errors}/10）", file=sys.stderr)
+                      if consecutive_errors >= 10:
+                          raise RuntimeError(f"Worker 持續回傳錯誤 HTTP {status_code}")
+                      time.sleep(2.0)
+                      continue
+
+                  consecutive_errors = 0
+                  state = str(data.get("status") or "").strip().lower()
+
+                  if status_code in (404, 410) or state == "expired":
+                      raise RuntimeError("登入工作階段已過期，請重新發起登入。")
+
+                  if state == "cancelled" or status_code == 409:
+                      return "cancelled", ""
+
+                  if state == "ready":
+                      raw_code = data.get("code")
+                      code = raw_code.strip() if isinstance(raw_code, str) else ""
+                      if not code or CONTROL_CHAR_RE.search(code):
+                          raise RuntimeError("收到的授權碼格式不正確，請重新開始登入。")
+                      return "ready", code
+
+                  time.sleep(2.0)
+
+              raise TimeoutError("等待授權碼逾時（超過 6 分鐘），請重新開始登入。")
+
+
+          def save_github_secret(raw_token: str) -> None:
+              proc = subprocess.run(
+                  ["gh", "secret", "set", SECRET_NAME, "--repo", REPO],
+                  input=raw_token,
+                  text=True,
+                  capture_output=True,
+                  check=False,
+              )
+              if proc.returncode != 0:
+                  print(
+                      f"gh secret set 失敗（exit {proc.returncode}），請檢查 CLAW_SYS_GITHUB_TOKEN 權限。",
+                      file=sys.stderr,
+                  )
+                  raise RuntimeError(
+                      f"無法寫入 GitHub Secret（{SECRET_NAME}），請確認 CLAW_SYS_GITHUB_TOKEN 具備寫入權限。"
+                  )
+
+
+          def main() -> int:
+              with tempfile.TemporaryDirectory(prefix="agy-remote-auth-") as tmp_home:
+                  env = {
+                      "PATH": os.environ.get("PATH", ""),
+                      "HOME": tmp_home,
+                      "TERM": "xterm-256color",
+                      "SSH_CONNECTION": "127.0.0.1 54321 127.0.0.1 22",
+                      "SSH_TTY": "/dev/pts/0",
+                      "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
+                  }
+
+                  master_fd, slave_fd = pty.openpty()
+                  fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 200, 0, 0))
+                  proc = subprocess.Popen(
+                      ["agy"],
+                      stdin=slave_fd,
+                      stdout=slave_fd,
+                      stderr=slave_fd,
+                      env=env,
+                      cwd=tmp_home,
+                      close_fds=True,
+                  )
+                  os.close(slave_fd)
+
+                  buf = bytearray()
+                  try:
+                      # 1. 啟動遠端 SSH 模式並選擇第 1 項 Google OAuth
+                      deadline = time.time() + 20
+                      sent_enter = False
+                      auth_url = None
+                      while time.time() < deadline:
+                          drain_pty(master_fd, buf, timeout=0.2)
+                          clean = strip_ansi(buf.decode("utf-8", errors="replace"))
+                          if not sent_enter and "Google OAuth" in clean:
+                              time.sleep(0.3)
+                              os.write(master_fd, b"\r")
+                              sent_enter = True
+                          if sent_enter and "authorization code" in clean.lower():
+                              drain_pty(master_fd, buf, timeout=0.3)
+                              clean = strip_ansi(buf.decode("utf-8", errors="replace"))
+                              auth_url = extract_auth_url(clean)
+                              if auth_url:
+                                  break
+                          if proc.poll() is not None:
+                              break
+
+                      if not auth_url:
+                          print("ERROR: 無法從 agy TUI 擷取 Google OAuth 授權網址", file=sys.stderr)
+                          report_result(False, error="無法取得 Google OAuth 授權連結，請稍後重試。")
+                          return 1
+
+                      print("已產生 Google OAuth 授權連結，正在傳送至 Telegram...")
+                      if post_auth_url(auth_url) == "cancelled":
+                          print("工作階段已於送出連結前取消，結束執行。")
+                          mark_reported()
+                          return 0
+
+                      # 2. 輪詢等待使用者透過 Telegram 貼上授權碼
+                      print("正在等待使用者貼回授權碼...")
+                      poll_status, code = poll_authorization_code(master_fd, buf, proc)
+                      if poll_status == "cancelled":
+                          print("使用者已取消登入，結束執行。")
+                          mark_reported()
+                          return 0
+
+                      # 3. 送出授權碼至 agy PTY（絕不列印授權碼）
+                      buf.clear()
+                      os.write(master_fd, code.encode("utf-8"))
+                      time.sleep(0.2)
+                      os.write(master_fd, b"\r")
+
+                      # 4. 等待 agy 產生 antigravity-oauth-token（最長 45 秒）
+                      token_path = os.path.join(
+                          tmp_home, ".gemini", "antigravity-cli", "antigravity-oauth-token"
+                      )
+                      exchange_deadline = time.time() + 45
+                      token_data = None
+                      raw_token = ""
+
+                      while time.time() < exchange_deadline:
+                          drain_pty(master_fd, buf, timeout=0.2)
+                          clean = strip_ansi(buf.decode("utf-8", errors="replace"))
+
+                          if "Got an error:" in clean:
+                              print("ERROR: agy 換發 OAuth 憑證失敗（Got an error）", file=sys.stderr)
+                              report_result(
+                                  False,
+                                  error="Google 授權碼驗證失敗（可能過期、已使用或貼錯），請重新開始登入。",
+                              )
+                              return 1
+
+                          if os.path.exists(token_path) and os.path.getsize(token_path) > 0:
+                              with open(token_path, "r", encoding="utf-8") as token_file:
+                                  raw_token = token_file.read()
+                              parsed = json.loads(raw_token)
+                              token_obj = parsed.get("token") if isinstance(parsed, dict) else None
+                              if isinstance(token_obj, dict) and token_obj.get("refresh_token"):
+                                  token_data = parsed
+                                  break
+
+                          if proc.poll() is not None and not os.path.exists(token_path):
+                              break
+
+                      if token_data is None:
+                          print("ERROR: 等待產生 antigravity-oauth-token 逾時或失敗", file=sys.stderr)
+                          report_result(
+                              False,
+                              error="等待 Google 換發憑證逾時或失敗，請重新開始登入。",
+                          )
+                          return 1
+
+                      email = (
+                          token_data.get("id_token_email")
+                          if isinstance(token_data.get("id_token_email"), str)
+                          else ""
+                      )
+
+                      # 5. 透過 stdin 安全寫入 Repository Secret
+                      save_github_secret(raw_token)
+                      print(f"✅ 已成功將憑證寫入 Repository Secret：{SECRET_NAME}")
+                      report_result(True, email=email)
+                      return 0
+
+                  except Exception as exc:
+                      message = str(exc) or "登入過程發生未知錯誤"
+                      print(f"ERROR: {message}", file=sys.stderr)
+                      report_result(False, error=message)
+                      return 1
+                  finally:
+                      if proc.poll() is None:
+                          proc.terminate()
+                          try:
+                              proc.wait(timeout=2)
+                          except subprocess.TimeoutExpired:
+                              proc.kill()
+                      try:
+                          os.close(master_fd)
+                      except OSError:
+                          pass
+
+
+          if __name__ == "__main__":
+              raise SystemExit(main())
+          PY
+
+      - name: 失敗時補充回報狀態
+        if: failure()
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f "${REPORTED_MARKER}" ]]; then
+            exit 0
+          fi
+          if [[ -z "${CALLBACK_URL:-}" || -z "${SESSION_ID:-}" || -z "${WEBHOOK_SECRET:-}" ]]; then
+            exit 0
+          fi
+          python3 - <<'PY'
+          import hashlib
+          import hmac
+          import json
+          import os
+          import urllib.request
+
+          callback_url = os.environ["CALLBACK_URL"].strip().rstrip("/")
+          session_id = os.environ["SESSION_ID"].strip()
+          secret_name = (os.environ.get("SECRET_NAME") or "AGY_OAUTH_TOKEN").strip()
+          webhook_secret = os.environ["WEBHOOK_SECRET"]
+
+          sig_payload = f"POST:result:{session_id}".encode("utf-8")
+          sig = hmac.new(webhook_secret.encode("utf-8"), sig_payload, hashlib.sha256).hexdigest()
+          body = json.dumps(
+              {
+                  "session_id": session_id,
+                  "ok": False,
+                  "secret_name": secret_name,
+                  "error": "雲端登入環境執行失敗，請查看 GitHub Actions 紀錄後重試。",
+              },
+              ensure_ascii=False,
+          ).encode("utf-8")
+          req = urllib.request.Request(
+              f"{callback_url}/result",
+              data=body,
+              headers={
+                  "Content-Type": "application/json",
+                  "User-Agent": "GitHubClaw-AgyAuth/1.0",
+                  "X-Agy-Auth-Signature": sig,
+              },
+              method="POST",
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=10):
+                  pass
+          except Exception:
+              pass
+          PY
