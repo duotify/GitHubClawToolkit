@@ -373,7 +373,7 @@ jobs:
             - 尚未完成個人 Google 帳號登入
             - 個人帳號憑證已過期或被撤銷
 
-            請在 Telegram 直接輸入 `/agy_login` 重新登入個人 Google 帳號後再試一次。
+            請在 Telegram 執行 `/templates` 選擇 `antigravity-personal` 覆蓋安裝並點擊「🔄 重新登入 Google 帳號」，完成重新授權後再試一次。
           google_quota_exceeded_message: |
             很抱歉，這個任務沒有順利完成。
 
