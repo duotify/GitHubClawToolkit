@@ -408,14 +408,19 @@ jobs:
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "${BRANCH}"
           git add -A
           if git diff --cached --quiet; then
-            echo "No changes to commit"
-            exit 0
+            echo "No uncommitted changes to commit"
+          else
+            git commit -m "Update AGY results for issue #${ISSUE_NUMBER}"
           fi
 
-          git checkout -B "${BRANCH}"
-          git commit -m "Update AGY results for issue #${ISSUE_NUMBER}"
+          if git rev-parse --verify "refs/remotes/origin/${BRANCH}" >/dev/null 2>&1 \
+            && [[ "$(git rev-list --count "origin/${BRANCH}..HEAD")" -eq 0 ]]; then
+            echo "No local commits to push"
+            exit 0
+          fi
 
           for attempt in {1..5}; do
             if git push origin "HEAD:${BRANCH}"; then
