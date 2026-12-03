@@ -70,13 +70,14 @@ jobs:
           node-version: 22
 
       - name: 狀態更新處理
-        if: ${{ (github.event_name == 'repository_dispatch' && github.event.client_payload.event_data == 'StatusUpdate') || inputs.event_data == 'StatusUpdate' }}
+        if: ${{ (github.event_name == 'repository_dispatch' && github.event.client_payload.event_data == 'StatusUpdate') || (github.event_name == 'workflow_dispatch' && inputs.event_data == 'StatusUpdate') }}
         shell: bash
         run: |
           echo "StatusUpdate event detected, performing status update..."
 
       - name: Setup Antigravity CLI credentials
-        if: ${{ (github.event_name == 'repository_dispatch' && github.event.client_payload.event_data != 'StatusUpdate') || inputs.event_data != 'StatusUpdate' }}
+        id: agy_auth
+        if: ${{ (github.event_name == 'repository_dispatch' && github.event.client_payload.event_data != 'StatusUpdate') || (github.event_name == 'workflow_dispatch' && inputs.event_data != 'StatusUpdate') }}
         shell: bash
         env:
           AGY_OAUTH_TOKEN: ${{ secrets.AGY_OAUTH_TOKEN }}
@@ -85,7 +86,24 @@ jobs:
         run: |
           set -euo pipefail
 
-          if [[ -z "${AGY_OAUTH_TOKEN}" ]]; then
+          RAW_COMMENT_ID="${COMMENT_ID:-}"
+          COMMENT_ID="${RAW_COMMENT_ID%\"}"
+          COMMENT_ID="${COMMENT_ID#\"}"
+          export COMMENT_ID
+
+          record_auth_error() {
+            local message="$1"
+            if [[ -n "${COMMENT_ID}" ]]; then
+              mkdir -p "artifacts/${COMMENT_ID}"
+              {
+                printf '%s\n' "${message}"
+                printf 'Error: No authentication information found.\n'
+              } > "artifacts/${COMMENT_ID}/error.log"
+            fi
+          }
+
+          if [[ -z "${AGY_OAUTH_TOKEN:-}" ]]; then
+            record_auth_error "Missing required secret: AGY_OAUTH_TOKEN"
             echo "::error::Missing required secret: AGY_OAUTH_TOKEN"
             exit 1
           fi
@@ -104,13 +122,29 @@ jobs:
           agy_dir = os.path.join(os.environ["HOME"], ".gemini", "antigravity-cli")
           token_path = os.path.join(agy_dir, "antigravity-oauth-token")
           settings_path = os.path.join(agy_dir, "settings.json")
+          comment_id = os.environ.get("COMMENT_ID", "").strip()
 
-          with open(token_path, "r", encoding="utf-8") as f:
-              data = json.load(f)
+          def fail_auth(msg: str) -> None:
+              if comment_id:
+                  err_dir = os.path.join("artifacts", comment_id)
+                  os.makedirs(err_dir, exist_ok=True)
+                  with open(os.path.join(err_dir, "error.log"), "w", encoding="utf-8") as ef:
+                      ef.write(f"{msg}\nError: No authentication information found.\n")
+              print(f"::error::{msg}", file=sys.stderr)
+              sys.exit(1)
 
-          token = data.get("token", {})
+          try:
+              with open(token_path, "r", encoding="utf-8") as f:
+                  data = json.load(f)
+          except (OSError, json.JSONDecodeError) as exc:
+              fail_auth(f"Invalid AGY_OAUTH_TOKEN JSON: {exc}")
+
+          if not isinstance(data, dict):
+              fail_auth("ERROR: AGY_OAUTH_TOKEN must be a JSON object")
+
+          token = data.get("token")
           if not isinstance(token, dict) or not token.get("refresh_token"):
-              sys.exit("ERROR: AGY_OAUTH_TOKEN must contain token.refresh_token")
+              fail_auth("ERROR: AGY_OAUTH_TOKEN must contain token.refresh_token")
 
           model = os.environ["AGY_MODEL"]
           use_g1_credits = os.environ.get("AGY_USE_G1_CREDITS", "false").strip().lower() == "true"
@@ -131,7 +165,7 @@ jobs:
           PY
 
       - name: Install Antigravity CLI
-        if: ${{ (github.event_name == 'repository_dispatch' && github.event.client_payload.event_data != 'StatusUpdate') || inputs.event_data != 'StatusUpdate' }}
+        if: ${{ (github.event_name == 'repository_dispatch' && github.event.client_payload.event_data != 'StatusUpdate') || (github.event_name == 'workflow_dispatch' && inputs.event_data != 'StatusUpdate') }}
         shell: bash
         run: |
           set -euo pipefail
@@ -140,7 +174,7 @@ jobs:
           "${HOME}/.local/bin/agy" --help >/dev/null
 
       - name: 執行任務
-        if: ${{ (github.event_name == 'repository_dispatch' && github.event.client_payload.event_data != 'StatusUpdate') || inputs.event_data != 'StatusUpdate' }}
+        if: ${{ (github.event_name == 'repository_dispatch' && github.event.client_payload.event_data != 'StatusUpdate') || (github.event_name == 'workflow_dispatch' && inputs.event_data != 'StatusUpdate') }}
         id: agy_task
         shell: bash
         env:
@@ -187,6 +221,14 @@ jobs:
             find artifacts -maxdepth 2 -type f | sort || true
             exit 1
           fi
+
+          # 重跑同一個 comment_id 時先清除舊產出，避免前次結果被誤認為本次完成輸出
+          mkdir -p "artifacts/${COMMENT_ID}"
+          rm -f \
+            "artifacts/${COMMENT_ID}/result.md" \
+            "artifacts/${COMMENT_ID}/result.partial.md" \
+            "artifacts/${COMMENT_ID}/output.json" \
+            "artifacts/${COMMENT_ID}/error.log"
 
           USER_PROMPT_CONTENT="$(cat "$USER_PROMPT_FILE")"
 
@@ -238,10 +280,22 @@ jobs:
             exit 1
           fi
 
+          if [[ $AGY_EXIT -ne 0 ]] || [[ -n "${AGY_STATUS}" && "${AGY_STATUS}" != "SUCCESS" ]]; then
+            if [[ -f "artifacts/${COMMENT_ID}/result.md" ]]; then
+              mv "artifacts/${COMMENT_ID}/result.md" "artifacts/${COMMENT_ID}/result.partial.md"
+              echo "::warning::Preserved partial result at artifacts/${COMMENT_ID}/result.partial.md before failing."
+            fi
+            if [[ ! -s "artifacts/${COMMENT_ID}/error.log" ]]; then
+              printf 'AGY failed with exit code %s (status=%s)\n' "${AGY_EXIT}" "${AGY_STATUS:-unknown}" >> "artifacts/${COMMENT_ID}/error.log"
+            fi
+            echo "::error::AGY task failed (exit=${AGY_EXIT}, status=${AGY_STATUS:-unknown})"
+            exit 1
+          fi
+
           if [[ ! -s "artifacts/${COMMENT_ID}/result.md" ]]; then
-            if [[ -n "${AGY_RESPONSE}" ]] && [[ "${AGY_STATUS}" == "SUCCESS" || $AGY_EXIT -eq 0 ]]; then
+            if [[ -n "${AGY_RESPONSE}" ]]; then
               printf '%s\n' "${AGY_RESPONSE}" > "artifacts/${COMMENT_ID}/result.md"
-            elif [[ $AGY_EXIT -eq 0 && -z "${AGY_STATUS}" && -s "artifacts/${COMMENT_ID}/output.json" ]]; then
+            elif [[ -s "artifacts/${COMMENT_ID}/output.json" ]]; then
               {
                 printf '🦞 任務完成（AGY CLI）\n\n'
                 cat "artifacts/${COMMENT_ID}/output.json"
@@ -249,11 +303,7 @@ jobs:
             fi
           fi
 
-          if [[ -s "artifacts/${COMMENT_ID}/result.md" ]]; then
-            if [[ $AGY_EXIT -ne 0 ]] || [[ -n "${AGY_STATUS}" && "${AGY_STATUS}" != "SUCCESS" ]]; then
-              echo "::warning::AGY exited with code ${AGY_EXIT} (status=${AGY_STATUS:-unknown}), but result.md was generated."
-            fi
-          else
+          if [[ ! -s "artifacts/${COMMENT_ID}/result.md" ]]; then
             if [[ ! -s "artifacts/${COMMENT_ID}/error.log" ]]; then
               printf 'AGY exited with code %s (status=%s) and produced no result.md\n' "${AGY_EXIT}" "${AGY_STATUS:-unknown}" >> "artifacts/${COMMENT_ID}/error.log"
             fi
@@ -261,22 +311,8 @@ jobs:
             exit 1
           fi
 
-      - name: 推送結果
-        if: always()
-        shell: bash
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A
-          if git diff --cached --quiet; then
-            echo "No changes to commit"
-          else
-            git commit -m "Update AGY results for issue #${{ env.ISSUE_NUMBER }}"
-          fi
-          git push origin "issue-${{ env.ISSUE_NUMBER }}" --force
-
       - name: 任務失敗處理
-        if: failure() && steps.agy_task.conclusion == 'failure'
+        if: failure() && (steps.agy_auth.conclusion == 'failure' || steps.agy_task.conclusion == 'failure')
         uses: duotify/GitHubClawToolkit/actions/error-handler-action@v1
         with:
           output_file: artifacts/${{ env.COMMENT_ID }}/error.log
@@ -294,9 +330,33 @@ jobs:
             Google Antigravity 回傳了 429（Too Many Requests）。這表示目前的個人訂閱額度（每 5 小時或每週上限）已暫時用盡，Google 暫時拒絕了這次請求。
 
             **您現在可以：**
-            - 等待 5 小時滾動額度刷新後，重新指派這個 issue 讓任務重跑一次
+            - 本機執行 `agy usage`（或在 `agy` 內輸入 `/usage`）確認剩餘額度與重置時間，等待額度刷新後重新指派此 issue
             - 若使用 Google AI Pro / Ultra 並已購買 AI Credits，可設定 Repository Variable `AGY_USE_G1_CREDITS` 為 `true` 啟用超額扣點
             - 或改選消耗較低的模型（例如 `Gemini 4 Hydrogen (Low)` / `Gemini 4 Hydrogen (Medium)`）後重試
+          rate_limit_message: |
+            很抱歉，這個任務沒有順利完成。
+
+            **發生了什麼事？**
+            Antigravity 服務回傳了 429（速率限制 / 配額耗盡）。這表示目前的個人訂閱額度（每 5 小時或每週上限）可能已暫時用盡，系統暫時拒絕了這次請求。
+
+            **您現在可以：**
+            - 本機執行 `agy usage`（或在 `agy` 內輸入 `/usage`）確認剩餘額度與重置時間，等待額度刷新後重新指派此 issue
+            - 若使用 Google AI Pro / Ultra 並已購買 AI Credits，可設定 Repository Variable `AGY_USE_G1_CREDITS` 為 `true` 啟用超額扣點
+            - 或改選消耗較低的模型（例如 `Gemini 4 Hydrogen (Low)` / `Gemini 4 Hydrogen (Medium)`）後重試
+
+      - name: 推送結果
+        if: always()
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+          else
+            git commit -m "Update AGY results for issue #${{ env.ISSUE_NUMBER }}"
+          fi
+          git push origin "HEAD:issue-${{ env.ISSUE_NUMBER }}" --force
 
       - name: 執行結果回報
         if: always()
