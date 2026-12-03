@@ -59,7 +59,7 @@ jobs:
           fi
 
           if [[ -z "${WEBHOOK_SECRET:-}" ]]; then
-            echo "::error::缺少 TELEGRAM_WEBHOOK_SECRET，無法驗證回呼簽章"
+            echo "::error::缺少 TELEGRAM_WEBHOOK_SECRET，無法驗證回呼請求"
             exit 1
           fi
 
@@ -99,8 +99,6 @@ jobs:
           rm -f "${REPORTED_MARKER}"
           python3 - <<'PY'
           import fcntl
-          import hashlib
-          import hmac
           import json
           import os
           import pty
@@ -166,11 +164,6 @@ jobs:
               return None
 
 
-          def sign_request(method: str, endpoint: str, session_id: str, secret: str) -> str:
-              payload = f"{method.upper()}:{endpoint}:{session_id}".encode("utf-8")
-              return hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
-
-
           def api_request(
               method: str,
               endpoint: str,
@@ -185,7 +178,7 @@ jobs:
               data = None
               headers = {
                   "User-Agent": "GitHubClaw-AgyAuth/1.0",
-                  "X-Agy-Auth-Signature": sign_request(method, endpoint, SESSION_ID, WEBHOOK_SECRET),
+                  "X-Agy-Auth-Secret": WEBHOOK_SECRET,
               }
               if body is not None:
                   data = json.dumps(body, ensure_ascii=False).encode("utf-8")
@@ -486,8 +479,6 @@ jobs:
             exit 0
           fi
           python3 - <<'PY'
-          import hashlib
-          import hmac
           import json
           import os
           import urllib.request
@@ -497,8 +488,6 @@ jobs:
           secret_name = (os.environ.get("SECRET_NAME") or "AGY_OAUTH_TOKEN").strip()
           webhook_secret = os.environ["WEBHOOK_SECRET"]
 
-          sig_payload = f"POST:result:{session_id}".encode("utf-8")
-          sig = hmac.new(webhook_secret.encode("utf-8"), sig_payload, hashlib.sha256).hexdigest()
           body = json.dumps(
               {
                   "session_id": session_id,
@@ -514,7 +503,7 @@ jobs:
               headers={
                   "Content-Type": "application/json",
                   "User-Agent": "GitHubClaw-AgyAuth/1.0",
-                  "X-Agy-Auth-Signature": sig,
+                  "X-Agy-Auth-Secret": webhook_secret,
               },
               method="POST",
           )
