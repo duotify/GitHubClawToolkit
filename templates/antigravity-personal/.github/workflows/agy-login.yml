@@ -31,7 +31,6 @@ jobs:
     timeout-minutes: 10
     env:
       SESSION_ID: ${{ inputs.session_id }}
-      CALLBACK_URL: ${{ inputs.callback_url }}
       SECRET_NAME: ${{ inputs.secret_name || 'AGY_OAUTH_TOKEN' }}
       WEBHOOK_SECRET: ${{ secrets.TELEGRAM_WEBHOOK_SECRET }}
       GH_TOKEN: ${{ secrets.CLAW_SYS_GITHUB_TOKEN }}
@@ -40,6 +39,10 @@ jobs:
       - name: 驗證輸入參數與憑證
         id: validate
         shell: bash
+        env:
+          RAW_CALLBACK_URL: ${{ inputs.callback_url }}
+          TRUSTED_WORKER_URL: ${{ vars.WORKER_URL }}
+          TRUSTED_GITHUBCLAW_WORKER_URL: ${{ vars.GITHUBCLAW_WORKER_URL }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -50,8 +53,84 @@ jobs:
           import sys
           import urllib.parse
 
+          HOSTNAME_RE = re.compile(
+              r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
+          )
+
+
+          def parse_strict_https_origin(raw_url: str, *, require_api_path: bool, label: str) -> str:
+              value = raw_url.strip()
+              if (
+                  not value
+                  or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value)
+                  or any(ch in value for ch in (";", "?", "#", "\\"))
+              ):
+                  raise ValueError(f"{label} 不可包含空白、控制字元、分號、反斜線、查詢參數或片段")
+
+              parsed = urllib.parse.urlparse(value)
+              try:
+                  port = parsed.port
+              except ValueError as exc:
+                  raise ValueError(f"{label} 連接埠解析失敗：{exc}") from exc
+
+              host = (parsed.hostname or "").strip().lower()
+              netloc_lower = parsed.netloc.lower()
+              if (
+                  parsed.scheme != "https"
+                  or port is not None
+                  or ":" in parsed.netloc
+                  or parsed.username
+                  or parsed.password
+                  or parsed.params
+                  or parsed.query
+                  or parsed.fragment
+                  or not host
+                  or "%" in parsed.netloc
+                  or host != netloc_lower
+                  or host.startswith(".")
+                  or host.endswith(".")
+                  or ".." in host
+              ):
+                  raise ValueError(
+                      f"{label} 格式無效（僅允許不含連接埠、尾端點號與使用者資訊的標準 HTTPS 網域）"
+                  )
+
+              if host in ("localhost", "localhost.localdomain") or host.endswith(
+                  (".local", ".internal", ".localhost")
+              ):
+                  raise ValueError(f"{label} 不可指向內部主機")
+
+              try:
+                  ipaddress.ip_address(host)
+              except ValueError:
+                  pass
+              else:
+                  raise ValueError(f"{label} 不可使用 IP 位址")
+
+              try:
+                  socket.inet_aton(host)
+              except OSError:
+                  pass
+              else:
+                  raise ValueError(f"{label} 不可使用 IPv4 位址")
+
+              if not HOSTNAME_RE.fullmatch(host):
+                  raise ValueError(f"{label} 必須為有效的多標籤網域名稱")
+
+              if require_api_path:
+                  if any(seg == ".." for seg in parsed.path.split("/")) or parsed.path not in (
+                      "/api/agy-auth",
+                      "/api/agy-auth/",
+                  ):
+                      raise ValueError(f"{label} 路徑必須為 /api/agy-auth")
+              elif parsed.path not in ("", "/"):
+                  raise ValueError(f"{label} 不可包含額外路徑")
+
+              return f"https://{host}"
+
+
           session_id = os.environ.get("SESSION_ID", "").strip()
-          callback_url = os.environ.get("CALLBACK_URL", "").strip()
+          callback_url = os.environ.get("RAW_CALLBACK_URL", "").strip()
           secret_name = (os.environ.get("SECRET_NAME") or "AGY_OAUTH_TOKEN").strip()
           webhook_secret = os.environ.get("WEBHOOK_SECRET", "")
           gh_token = os.environ.get("GH_TOKEN", "")
@@ -60,60 +139,40 @@ jobs:
               print("::error::session_id 格式無效", file=sys.stderr)
               sys.exit(1)
 
-          if (
-              not callback_url
-              or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in callback_url)
-              or "?" in callback_url
-              or "#" in callback_url
-          ):
-              print("::error::callback_url 不可包含空白、控制字元、查詢參數或片段", file=sys.stderr)
-              sys.exit(1)
-
-          try:
-              parsed = urllib.parse.urlparse(callback_url)
-              _ = parsed.port
-              host = (parsed.hostname or "").strip().lower()
-          except ValueError as exc:
-              print(f"::error::callback_url 解析失敗：{exc}", file=sys.stderr)
-              sys.exit(1)
-
-          host_norm = host.rstrip(".")
-          path_norm = parsed.path.rstrip("/")
-          if (
-              parsed.scheme != "https"
-              or not host_norm
-              or "%" in host_norm
-              or parsed.username
-              or parsed.password
-              or parsed.params
-              or parsed.query
-              or parsed.fragment
-              or any(seg == ".." for seg in parsed.path.split("/"))
-              or path_norm != "/api/agy-auth"
-          ):
-              print("::error::callback_url 格式無效（必須為 https://<host>/api/agy-auth）", file=sys.stderr)
-              sys.exit(1)
-
-          if host_norm in ("localhost", "localhost.localdomain") or host_norm.endswith(
-              (".local", ".internal", ".localhost")
-          ):
-              print("::error::callback_url 不可指向內部主機", file=sys.stderr)
-              sys.exit(1)
-
-          try:
-              ip = ipaddress.ip_address(host_norm)
-              if not ip.is_global:
-                  print("::error::callback_url 不可指向非公開 IP 位址", file=sys.stderr)
-                  sys.exit(1)
-          except ValueError:
+          trusted_origins: set[str] = set()
+          for var_name in ("TRUSTED_WORKER_URL", "TRUSTED_GITHUBCLAW_WORKER_URL"):
+              raw_var = os.environ.get(var_name, "").strip()
+              if not raw_var:
+                  continue
               try:
-                  packed = socket.inet_aton(host_norm)
-                  ip4 = ipaddress.IPv4Address(packed)
-                  if not ip4.is_global:
-                      print("::error::callback_url 不可指向非公開 IPv4 位址", file=sys.stderr)
-                      sys.exit(1)
-              except OSError:
-                  pass
+                  trusted_origins.add(
+                      parse_strict_https_origin(raw_var, require_api_path=False, label=var_name)
+                  )
+              except ValueError as exc:
+                  print(f"::warning::忽略無效的受信任變數 {var_name}：{exc}", file=sys.stderr)
+
+          if not trusted_origins:
+              print(
+                  "::error::缺少受信任的 Repository Variable（WORKER_URL 或 GITHUBCLAW_WORKER_URL），"
+                  "為防止洩漏 TELEGRAM_WEBHOOK_SECRET 已中止執行。請先執行 deploy-lobster-burger 或設定 Repository Variable WORKER_URL。",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          try:
+              callback_origin = parse_strict_https_origin(
+                  callback_url, require_api_path=True, label="callback_url"
+              )
+          except ValueError as exc:
+              print(f"::error::{exc}", file=sys.stderr)
+              sys.exit(1)
+
+          if callback_origin not in trusted_origins:
+              print(
+                  "::error::callback_url 網域與受信任的 Worker origin（WORKER_URL / GITHUBCLAW_WORKER_URL）不符，已拒絕傳送憑證",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
 
           if not re.fullmatch(r"AGY_[A-Z0-9_]{1,59}", secret_name):
               print("::error::secret_name 格式無效（僅允許 AGY_ 開頭的 Secret 名稱）", file=sys.stderr)
@@ -126,6 +185,12 @@ jobs:
           if not gh_token:
               print("::error::缺少 CLAW_SYS_GITHUB_TOKEN，無法自動寫入 Repository Secret", file=sys.stderr)
               sys.exit(1)
+
+          safe_callback_url = f"{callback_origin}/api/agy-auth"
+          github_output = os.environ.get("GITHUB_OUTPUT", "").strip()
+          if github_output:
+              with open(github_output, "a", encoding="utf-8") as fh:
+                  fh.write(f"callback_url={safe_callback_url}\n")
 
           print("✅ 輸入參數與環境憑證驗證通過", flush=True)
           PY
@@ -154,6 +219,8 @@ jobs:
       - name: 執行遠端 Google OAuth 登入並寫入 Secret
         id: run_login
         shell: bash
+        env:
+          CALLBACK_URL: ${{ steps.validate.outputs.callback_url }}
         run: |
           set -euo pipefail
           rm -f "${REPORTED_MARKER}"
@@ -692,6 +759,7 @@ jobs:
         if: (failure() || cancelled()) && steps.validate.outcome == 'success'
         shell: bash
         env:
+          CALLBACK_URL: ${{ steps.validate.outputs.callback_url }}
           JOB_STATUS: ${{ job.status }}
         run: |
           set -euo pipefail
